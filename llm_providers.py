@@ -76,8 +76,19 @@ class _DeepSeekMessages:
         )
         resp.raise_for_status()
         data = resp.json()
-        text = (data.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        choice = (data.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        text = message.get("content") or ""
         usage = data.get("usage") or {}
+        if not text.strip():
+            # 思考(reasoning_content)だけで出力の上限に達すると、本文が空で返る。原因を切り分けられるよう残す
+            logger.warning(
+                "DeepSeekの応答本文が空でした: finish_reason=%s reasoning_chars=%d completion_tokens=%s max_tokens=%s",
+                choice.get("finish_reason"),
+                len(message.get("reasoning_content") or ""),
+                usage.get("completion_tokens"),
+                min(int(max_tokens), limit),
+            )
         return SimpleNamespace(
             content=[SimpleNamespace(type="text", text=text)],
             usage=SimpleNamespace(

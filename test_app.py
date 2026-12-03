@@ -1318,6 +1318,18 @@ def test_generate_body_returns_body():
     assert "_token_usage" not in body
 
 
+def test_generate_body_returns_502_when_body_is_empty():
+    empty = {"body": "  ", "_token_usage": {"input_tokens": 10, "output_tokens": 4000}}
+    with patch("app.generate_paper_body", return_value=empty):
+        resp = client.post(
+            "/generate/body",
+            json={"title": "テストの論文", "sections": _SAMPLE_SECTIONS},
+        )
+
+    assert resp.status_code == 502
+    assert "本文を生成できませんでした" in resp.json()["detail"]
+
+
 def test_generate_body_requires_title():
     resp = client.post(
         "/generate/body",

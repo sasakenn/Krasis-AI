@@ -1409,6 +1409,15 @@ def generate_body(payload: PaperBodyRequest, user_id: str = Depends(get_current_
     usage = result.pop("_token_usage", {"input_tokens": 0, "output_tokens": 0})
     add_token_usage(user_id, usage["input_tokens"] + usage["output_tokens"])
 
+    # AIが本文を1文字も返さなかった場合(出力の上限を思考に使い切った等)に200で空を返すと、
+    # 画面は何も表示せずボタンに戻るだけになり、利用者には失敗が分からない。明示的にエラーにする。
+    if not (result.get("body") or "").strip():
+        logger.warning("本文の生成結果が空でした(title=%r, tokens=%s)", payload.title[:50], usage)
+        raise HTTPException(
+            status_code=502,
+            detail="本文を生成できませんでした。時間をおいて、もう一度お試しください。",
+        )
+
     return result
 
 

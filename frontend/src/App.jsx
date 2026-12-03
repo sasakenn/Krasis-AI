@@ -245,6 +245,8 @@ function OutlineResult({ outline, onUpdateOutline, idPrefix = 'section' }) {
       })
       if (!resp.ok) throw new Error(await readErrorMessage(resp))
       const data = await resp.json()
+      // 空の本文で更新すると、エラーも出ずにボタンへ戻るだけになるため、失敗として表示する
+      if (!data?.body?.trim()) throw new Error('本文を生成できませんでした。もう一度お試しください。')
       onUpdateOutline?.({ ...outline, body: data.body })
     } catch (err) {
       setBodyError(String(err))
