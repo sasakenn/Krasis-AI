@@ -120,6 +120,9 @@ def generate_paper_body(
             model=MODEL,
             max_tokens=max_tokens,
             messages=[{"role": "user", "content": prompt}],
+            # 思考モードのままだと、DeepSeekが出力の上限を思考だけで使い切り、本文が空で返ることがあった
+            # (finish_reason=length)。本文の執筆には思考は不要なので、上限をすべて本文に使う。
+            thinking={"type": "disabled"},
         )
         text_block = next((b for b in resp.content if b.type == "text"), None)
         body = text_block.text.strip() if text_block else fallback_answer(lang)

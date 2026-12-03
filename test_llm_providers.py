@@ -47,3 +47,18 @@ def test_deepseek_client_matches_the_anthropic_response_shape(monkeypatch):
     assert body["max_tokens"] == llm_providers.DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS  # 上限に切り詰める
     assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer sk-test"
     assert post.call_args.args[0] == "https://api.deepseek.com/chat/completions"
+
+
+def test_deepseek_forwards_thinking_disabled(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "deepseek")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    client = llm_providers.build_client()
+    fake = MagicMock()
+    fake.json.return_value = {"choices": [{"message": {"content": "本文"}}], "usage": {}}
+    with patch.object(llm_providers.requests, "post", return_value=fake) as post:
+        client.messages.create(
+            model="m", max_tokens=100, messages=[{"role": "user", "content": "q"}], thinking={"type": "disabled"}
+        )
+        client.messages.create(model="m", max_tokens=100, messages=[{"role": "user", "content": "q"}])
+    assert post.call_args_list[0].kwargs["json"]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in post.call_args_list[1].kwargs["json"]

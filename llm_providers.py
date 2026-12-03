@@ -28,7 +28,8 @@ DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 # 出力トークンの上限(モデルごとの上限を超えるとAPIがエラーを返すため、超える指定は切り詰める)
 DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS = 8000
-DEEPSEEK_TIMEOUT_SECONDS = 120
+# 論文本文(最大8000トークン)を一度に返すと2分を超えることがあるため、余裕を持たせる
+DEEPSEEK_TIMEOUT_SECONDS = 300
 
 
 def provider_name() -> str:
@@ -60,7 +61,7 @@ class _DeepSeekMessages:
         self._api_key = api_key
         self._base_url = base_url.rstrip("/")
 
-    def create(self, *, model, max_tokens, messages, system=None, **_ignored):
+    def create(self, *, model, max_tokens, messages, system=None, thinking=None, **_ignored):
         chat_messages = []
         if system:
             chat_messages.append({"role": "system", "content": _flatten_content(system)})
@@ -68,10 +69,15 @@ class _DeepSeekMessages:
             chat_messages.append({"role": message["role"], "content": _flatten_content(message["content"])})
 
         limit = int(os.getenv("DEEPSEEK_MAX_OUTPUT_TOKENS", DEFAULT_DEEPSEEK_MAX_OUTPUT_TOKENS))
+        body = {"model": model, "messages": chat_messages, "max_tokens": min(int(max_tokens), limit), "stream": False}
+        if thinking:
+            # Anthropicと同じ形の thinking={"type": "enabled"/"disabled"} を、DeepSeekの同名の指定に渡す
+            # (DeepSeekは既定で思考モードがオンで、思考の分も max_tokens を消費する)
+            body["thinking"] = {"type": thinking.get("type", "enabled")}
         resp = requests.post(
             f"{self._base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
-            json={"model": model, "messages": chat_messages, "max_tokens": min(int(max_tokens), limit), "stream": False},
+            json=body,
             timeout=DEEPSEEK_TIMEOUT_SECONDS,
         )
         resp.raise_for_status()
