@@ -47,3 +47,34 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
 }
+
+// iOS/iPadOS 27以降、Xcode 27のSDKでビルドしたアプリはUISceneの仕組みに対応していないと
+// 起動直後に終了する(App Reviewで「起動時にクラッシュ」として却下された原因)。
+// 画面はInfo.plistのUISceneStoryboardFile(Main)から作られ、CapacitorのBridgeViewControllerが載る。
+// URLやユニバーサルリンクはシーン経由で届くため、これまでどおりCapacitorへ渡す。
+// (Xcodeのプロジェクトにファイルを追加せずに済むよう、AppDelegate.swiftに同居させている)
+class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+
+    var window: UIWindow?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard scene is UIWindowScene else { return }
+        // 起動のきっかけになったURL/アクティビティも、起動後と同じ経路でCapacitorに渡す
+        for context in connectionOptions.urlContexts {
+            _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: context.url, options: [:])
+        }
+        for activity in connectionOptions.userActivities {
+            _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, continue: activity, restorationHandler: { _ in })
+        }
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        for context in URLContexts {
+            _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, open: context.url, options: [:])
+        }
+    }
+
+    func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        _ = ApplicationDelegateProxy.shared.application(UIApplication.shared, continue: userActivity, restorationHandler: { _ in })
+    }
+}
