@@ -210,6 +210,63 @@ def init_db() -> None:
         conn.execute(
             "UPDATE code_logins SET code_issued_at = created_at WHERE code_issued_at IS NULL"
         )
+
+        # --- 招待コード(インフルエンサー施策の効果測定) ---
+        # コード本体。codeは大文字に正規化して保存する(入力は大文字・小文字を区別しない)。
+        # owner_emailはコードの持ち主(インフルエンサー本人)の登録メール。自分のコードの自己使用を防ぐ。
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS referral_codes (
+                code TEXT PRIMARY KEY,
+                influencer_name TEXT NOT NULL,
+                owner_email TEXT,
+                reward_plan TEXT,
+                reward_days INTEGER NOT NULL DEFAULT 0,
+                expires_at TEXT,
+                disabled_at TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        # ?ref=CODE 付きのリンクが開かれた回数。IPは生の値を残さず、ハッシュだけを持つ。
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS referral_clicks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code TEXT NOT NULL,
+                ip_hash TEXT,
+                device_id TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_referral_clicks_code ON referral_clicks(code)")
+        # 招待経由のユーザーの支払い(有料転換と売上の集計用)。event_idで同じ通知の二重計上を防ぐ。
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS referral_payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                user_id TEXT NOT NULL,
+                code TEXT NOT NULL,
+                source TEXT NOT NULL,
+                plan TEXT,
+                amount REAL NOT NULL DEFAULT 0,
+                currency TEXT,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_referral_payments_code ON referral_payments(code)")
+        # ユーザーごとの招待コード(1人1回、登録後は変更不可)と、不正検知の材料・判定結果。
+        _ensure_column(conn, "users", "referral_code", "TEXT")
+        _ensure_column(conn, "users", "referred_at", "TEXT")
+        _ensure_column(conn, "users", "referral_ip_hash", "TEXT")
+        _ensure_column(conn, "users", "referral_device_id", "TEXT")
+        _ensure_column(conn, "users", "referral_flag", "TEXT")
+        # 招待特典の期間限定プラン(例: Proを7日間)。課金中のプランがあればそちらを優先する。
+        _ensure_column(conn, "entitlements", "trial_plan", "TEXT")
+        _ensure_column(conn, "entitlements", "trial_until", "TEXT")
         conn.execute(
             "INSERT OR IGNORE INTO users (id, email, created_at) VALUES (?, NULL, ?)",
             (LEGACY_USER_ID, datetime.now(timezone.utc).isoformat()),
@@ -569,7 +626,7 @@ def get_or_create_entitlement(user_id: str) -> dict:
     now = datetime.now(timezone.utc)
     with _connect() as conn:
         row = conn.execute(
-            "SELECT user_id, plan, tokens_used, period_start, stripe_customer_id, plan_source FROM entitlements WHERE user_id = ?",
+            "SELECT user_id, plan, tokens_used, period_start, stripe_customer_id, plan_source, trial_plan, trial_until FROM entitlements WHERE user_id = ?",
             (user_id,),
         ).fetchone()
 
@@ -586,9 +643,10 @@ def get_or_create_entitlement(user_id: str) -> dict:
                 "period_start": now_iso,
                 "stripe_customer_id": None,
                 "plan_source": None,
+                "trial_until": None,
             }
 
-        entitlement = dict(row)
+        entitlement = _apply_trial(dict(row), now)
         period_start = datetime.fromisoformat(entitlement["period_start"])
         if _period_key(period_start) != _period_key(now):
             now_iso = now.isoformat()
@@ -599,6 +657,25 @@ def get_or_create_entitlement(user_id: str) -> dict:
             entitlement["tokens_used"] = 0
             entitlement["period_start"] = now_iso
         return entitlement
+
+
+def _apply_trial(entitlement: dict, now: datetime) -> dict:
+    """招待特典の期間限定プランを、課金していない(free)間だけ実際のプランとして扱う。
+
+    課金中(Stripe/Apple)ならそちらを優先する。期限を過ぎたら何もしない(自動でfreeに戻る)。
+    trial_untilは「今、特典で上がっている」時だけ値を返す(画面で体験中と表示するため)。
+    """
+    trial_plan = entitlement.pop("trial_plan", None)
+    trial_until = entitlement.pop("trial_until", None)
+    entitlement["trial_until"] = None
+    if entitlement["plan"] == DEFAULT_PLAN and trial_plan and trial_until:
+        until = datetime.fromisoformat(trial_until)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        if until > now:
+            entitlement["plan"] = trial_plan
+            entitlement["trial_until"] = until.isoformat()
+    return entitlement
 
 
 def add_token_usage(user_id: str, tokens: int) -> dict:
@@ -1355,3 +1432,226 @@ def get_prompt_entry_detail(source: str, entry_id: int) -> dict | None:
             return result
 
     raise ValueError(f"unknown source: {source}")
+
+
+# --- 招待コード ---
+
+def create_referral_code(
+    code: str,
+    influencer_name: str,
+    owner_email: str | None,
+    reward_plan: str | None,
+    reward_days: int,
+    expires_at: str | None,
+) -> bool:
+    """招待コードを作る。同じコードが既にあればFalse(上書きしない)。codeは呼び出し側で正規化済み。"""
+    with _connect() as conn:
+        try:
+            conn.execute(
+                """
+                INSERT INTO referral_codes
+                    (code, influencer_name, owner_email, reward_plan, reward_days, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    code,
+                    influencer_name,
+                    owner_email,
+                    reward_plan,
+                    reward_days,
+                    expires_at,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        except sqlite3.IntegrityError:
+            return False
+    return True
+
+
+def get_referral_code(code: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM referral_codes WHERE code = ?", (code,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_referral_code_disabled(code: str, disabled: bool) -> bool:
+    """コードを無効化(または再度有効化)する。コードが無ければFalse。"""
+    with _connect() as conn:
+        cur = conn.execute(
+            "UPDATE referral_codes SET disabled_at = ? WHERE code = ?",
+            (datetime.now(timezone.utc).isoformat() if disabled else None, code),
+        )
+    return cur.rowcount > 0
+
+
+def record_referral_click(code: str, ip_hash: str | None, device_id: str | None) -> None:
+    with _connect() as conn:
+        conn.execute(
+            "INSERT INTO referral_clicks (code, ip_hash, device_id, created_at) VALUES (?, ?, ?, ?)",
+            (code, ip_hash, device_id, datetime.now(timezone.utc).isoformat()),
+        )
+
+
+def get_user_referral(user_id: str) -> dict | None:
+    """ユーザーの作成日時と招待コードの状態を返す(ユーザーがいなければNone)。"""
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT id, email, created_at, referral_code, referred_at, referral_flag FROM users WHERE id = ?",
+            (user_id,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def attach_referral(
+    user_id: str, code: str, ip_hash: str | None, device_id: str | None, flag: str | None
+) -> bool:
+    """ユーザーに招待コードを紐づける。既に紐づいていれば何もせずFalse(1人1回・変更不可)。"""
+    with _connect() as conn:
+        cur = conn.execute(
+            """
+            UPDATE users
+            SET referral_code = ?, referred_at = ?, referral_ip_hash = ?, referral_device_id = ?, referral_flag = ?
+            WHERE id = ? AND referral_code IS NULL
+            """,
+            (code, datetime.now(timezone.utc).isoformat(), ip_hash, device_id, flag, user_id),
+        )
+    return cur.rowcount > 0
+
+
+def count_recent_referrals(ip_hash: str | None = None, device_id: str | None = None, hours: int = 24) -> int:
+    """直近hours時間に、同じIP(ハッシュ)または同じ端末から招待コード付きで登録された件数。"""
+    if not ip_hash and not device_id:
+        return 0
+    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    clauses, params = [], []
+    if ip_hash:
+        clauses.append("referral_ip_hash = ?")
+        params.append(ip_hash)
+    if device_id:
+        clauses.append("referral_device_id = ?")
+        params.append(device_id)
+    with _connect() as conn:
+        row = conn.execute(
+            f"SELECT COUNT(*) AS n FROM users WHERE referred_at >= ? AND ({' OR '.join(clauses)})",
+            (since, *params),
+        ).fetchone()
+    return int(row["n"])
+
+
+def owner_logged_in_from_ip(owner_email: str, ip_address: str, days: int = 30) -> bool:
+    """コードの持ち主(owner_emailのアカウント)が、直近days日にこのIPからログインしたことがあるか。"""
+    if not owner_email or not ip_address:
+        return False
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with _connect() as conn:
+        owner_ids = [
+            r["id"]
+            for r in conn.execute("SELECT id FROM users WHERE lower(email) = ?", (owner_email.lower(),)).fetchall()
+        ]
+        if not owner_ids:
+            return False
+        placeholders = ",".join("?" for _ in owner_ids)
+        row = conn.execute(
+            f"""
+            SELECT 1 FROM security_events
+            WHERE subject IN ({placeholders}) AND ip_address = ? AND event_type = 'login_success' AND created_at >= ?
+            LIMIT 1
+            """,
+            (*owner_ids, ip_address, since),
+        ).fetchone()
+    return row is not None
+
+
+def grant_trial(user_id: str, plan: str, until_iso: str) -> None:
+    """招待特典の期間限定プランを付ける(課金プランには触らない)。"""
+    get_or_create_entitlement(user_id)
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE entitlements SET trial_plan = ?, trial_until = ? WHERE user_id = ?",
+            (plan, until_iso, user_id),
+        )
+
+
+def record_referral_payment(
+    event_id: str, user_id: str, source: str, plan: str | None, amount: float, currency: str | None
+) -> bool:
+    """招待経由のユーザーの支払いを記録する。招待コードが無いユーザー、同じevent_idの再送は記録しない。"""
+    with _connect() as conn:
+        row = conn.execute("SELECT referral_code FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row or not row["referral_code"]:
+            return False
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO referral_payments
+                (event_id, user_id, code, source, plan, amount, currency, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                event_id,
+                user_id,
+                row["referral_code"],
+                source,
+                plan,
+                amount,
+                (currency or "").upper() or None,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+    return cur.rowcount > 0
+
+
+# 本番の支払いだけを集計する(Stripeのテストモード・Appleのサンドボックスは除く)
+LIVE_PAYMENT_SOURCES = ("stripe", "apple")
+
+
+def referral_stats() -> list[dict]:
+    """コードごとの、クリック数・登録数・要注意の登録数・有料転換数・売上(通貨ごと)。"""
+    placeholders = ",".join("?" for _ in LIVE_PAYMENT_SOURCES)
+    with _connect() as conn:
+        codes = [dict(r) for r in conn.execute("SELECT * FROM referral_codes ORDER BY created_at DESC").fetchall()]
+        clicks = {
+            r["code"]: r["n"]
+            for r in conn.execute("SELECT code, COUNT(*) AS n FROM referral_clicks GROUP BY code").fetchall()
+        }
+        signups = {
+            r["referral_code"]: (r["n"], r["flagged"])
+            for r in conn.execute(
+                """
+                SELECT referral_code, COUNT(*) AS n,
+                       SUM(CASE WHEN referral_flag IS NOT NULL THEN 1 ELSE 0 END) AS flagged
+                FROM users WHERE referral_code IS NOT NULL GROUP BY referral_code
+                """
+            ).fetchall()
+        }
+        conversions = {
+            r["code"]: r["n"]
+            for r in conn.execute(
+                f"SELECT code, COUNT(DISTINCT user_id) AS n FROM referral_payments WHERE source IN ({placeholders}) GROUP BY code",
+                LIVE_PAYMENT_SOURCES,
+            ).fetchall()
+        }
+        revenue: dict[str, dict[str, float]] = {}
+        for r in conn.execute(
+            f"""
+            SELECT code, COALESCE(currency, '') AS currency, SUM(amount) AS total
+            FROM referral_payments WHERE source IN ({placeholders}) GROUP BY code, currency
+            """,
+            LIVE_PAYMENT_SOURCES,
+        ).fetchall():
+            revenue.setdefault(r["code"], {})[r["currency"] or "?"] = round(r["total"], 2)
+
+    items = []
+    for c in codes:
+        n_signups, n_flagged = signups.get(c["code"], (0, 0))
+        items.append(
+            {
+                **c,
+                "clicks": clicks.get(c["code"], 0),
+                "signups": n_signups,
+                "flagged_signups": n_flagged or 0,
+                "conversions": conversions.get(c["code"], 0),
+                "revenue": revenue.get(c["code"], {}),
+            }
+        )
+    return items
+

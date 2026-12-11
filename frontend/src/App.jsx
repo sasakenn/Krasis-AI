@@ -21,6 +21,7 @@ import { AI_LANGUAGE_NAMES, LANGUAGES, getStoredLanguage, localeFor, useLanguage
 import itoMascot from './assets/ito-mascot.png'
 import { isAppleSignInAvailable, requestAppleIdentityToken } from './appleSignIn'
 import { SUBSCRIPTIONS_URL, describePurchaseError, isIapAvailable, isIosNativeApp, isNativeApp, purchasePlan, restorePurchases } from './iap'
+import { captureReferralFromUrl, clearPendingReferral, getDeviceId, getPendingReferral, normalizeReferralCode, savePendingReferral } from './referral'
 
 const PRIVACY_POLICY_URL = 'https://krasis.xyz/legal/privacy/'
 
@@ -146,6 +147,24 @@ function apiFetch(url, options = {}) {
     }
     return resp
   })
+}
+
+// iPhoneアプリでは、サーバーの設定(REFERRAL_ALLOW_IN_IOS_APP)で招待コードを止められる。
+// 設定を取れなかったときは、出さない側に倒す(審査への影響を避けるため)。
+async function isReferralAllowedHere() {
+  if (!isIosNativeApp()) return true
+  try {
+    const resp = await fetch(`${API_ORIGIN}/referral/config`)
+    if (!resp.ok) return false
+    const data = await resp.json()
+    return Boolean(data?.ios_enabled)
+  } catch {
+    return false
+  }
+}
+
+function referralPlatform() {
+  return isIosNativeApp() ? 'ios' : 'web'
 }
 
 async function createSessionOnServer(title) {
@@ -408,6 +427,47 @@ function LoginScreen({ onToken, initialMfaToken, initialError }) {
   const [codeInput, setCodeInput] = useState('')
   const [codeLoading, setCodeLoading] = useState(false)
   const [codeAuthNotice, setCodeAuthNotice] = useState(null)
+  // 招待コード(任意)。?ref= のリンクから来た場合は、保存しておいたコードが最初から入る
+  const [referralCode, setReferralCode] = useState(() => getPendingReferral() || '')
+  const [referralAllowed, setReferralAllowed] = useState(!isIosNativeApp())
+  const [referralHint, setReferralHint] = useState(null)
+
+  useEffect(() => {
+    let cancelled = false
+    isReferralAllowedHere().then((allowed) => {
+      if (!cancelled) setReferralAllowed(allowed)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // 入力欄から離れたときに、コードが使えるかと特典を確認する(Apple等で登録する場合にも使えるよう保存する)
+  async function checkReferralCode() {
+    const code = normalizeReferralCode(referralCode)
+    setReferralHint(null)
+    if (!code) {
+      clearPendingReferral()
+      return
+    }
+    try {
+      const resp = await fetch(`${API_ORIGIN}/referral/validate?code=${encodeURIComponent(code)}`)
+      if (!resp.ok) {
+        setReferralHint({ error: true, text: await readErrorMessage(resp) })
+        return
+      }
+      const data = await resp.json()
+      savePendingReferral(data.code)
+      setReferralHint({
+        error: false,
+        text: data.reward_plan && data.reward_days
+          ? t('login.referralReward', { plan: data.reward_plan.toUpperCase(), days: data.reward_days })
+          : null,
+      })
+    } catch {
+      // 確認できなくても、登録時にサーバーで確かめる
+    }
+  }
 
   // 多要素認証(認証アプリ)が有効なアカウントの場合、一次認証(ログインコード、
   // またはApple/Google/GitHub)の後にこのmfaTokenを使って6桁コードの入力を求める
@@ -435,10 +495,17 @@ function LoginScreen({ onToken, initialMfaToken, initialError }) {
       const resp = await fetch(`${API_ORIGIN}/auth/code/signup`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: codeEmail }),
+        body: JSON.stringify({
+          email: codeEmail,
+          ...(referralAllowed && normalizeReferralCode(referralCode)
+            ? { referral_code: normalizeReferralCode(referralCode), device_id: getDeviceId(), platform: referralPlatform() }
+            : {}),
+        }),
       })
       if (!resp.ok) throw new Error(await readErrorMessage(resp))
       const data = await resp.json()
+      // 招待コードはこの時点でサーバーがアカウントに紐づけたので、端末の保存分は消す
+      if (normalizeReferralCode(referralCode)) clearPendingReferral()
       // サインアップ単体ではセッションを発行しない(コードの持ち主であることを
       // 確認する前にログインさせない仕様)。届いたコードを入力する画面へ誘導する。
       setCodeAuthNotice(data.message)
@@ -737,6 +804,31 @@ function LoginScreen({ onToken, initialMfaToken, initialError }) {
                   value={codeEmail}
                   onChange={(e) => setCodeEmail(e.target.value)}
                 />
+                {referralAllowed && (
+                  <>
+                    <input
+                      type="text"
+                      className="referral-input"
+                      placeholder={t('login.referralPlaceholder')}
+                      aria-label={t('login.referralPlaceholder')}
+                      autoCapitalize="characters"
+                      autoComplete="off"
+                      spellCheck={false}
+                      maxLength={32}
+                      value={referralCode}
+                      onChange={(e) => {
+                        setReferralCode(e.target.value)
+                        setReferralHint(null)
+                      }}
+                      onBlur={checkReferralCode}
+                    />
+                    {referralHint?.text && (
+                      <small className={referralHint.error ? 'referral-hint referral-hint-error' : 'referral-hint'} role={referralHint.error ? 'alert' : undefined}>
+                        {referralHint.text}
+                      </small>
+                    )}
+                  </>
+                )}
                 <button type="submit" className="login-button" disabled={codeLoading}>
                   {codeLoading ? t('common.loadingEllipsis') : t('login.signupSubmit')}
                 </button>
@@ -3561,6 +3653,210 @@ function AdminPromptAnalytics() {
 // 運営者向け管理ダッシュボード(/admin)。app.py側の/admin/overviewが
 // ADMIN_EMAILS/ADMIN_USER_IDSに該当しないユーザーには403を返すので、
 // その場合はここでエラーメッセージだけを表示する。
+function referralStatus(item, t) {
+  if (item.disabled_at) return { key: 'disabled', label: t('admin.statusDisabled') }
+  if (item.expires_at && new Date(item.expires_at) <= new Date()) return { key: 'expired', label: t('admin.statusExpired') }
+  return { key: 'active', label: t('admin.statusActive') }
+}
+
+function formatRevenue(revenue, lang) {
+  const entries = Object.entries(revenue || {})
+  if (entries.length === 0) return '—'
+  return entries
+    .map(([currency, amount]) => {
+      try {
+        return new Intl.NumberFormat(localeFor(lang), { style: 'currency', currency }).format(amount)
+      } catch {
+        return `${currency} ${amount}`
+      }
+    })
+    .join(' / ')
+}
+
+// 管理画面: 招待コードの発行・無効化と、コードごとの効果(クリック→登録→有料転換→売上)
+function AdminReferrals() {
+  const { lang, t } = useLanguage()
+  const [items, setItems] = useState(null)
+  const [error, setError] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const emptyForm = { code: '', influencer_name: '', owner_email: '', reward_plan: 'pro', reward_days: 7, expires_at: '' }
+  const [form, setForm] = useState(emptyForm)
+
+  const load = useCallback(async () => {
+    setError(null)
+    try {
+      const resp = await apiFetch('/admin/referrals')
+      if (!resp.ok) throw new Error(await readErrorMessage(resp))
+      setItems((await resp.json()).items)
+    } catch (e) {
+      setError(e.message || t('admin.loadFailed'))
+    }
+  }, [t])
+
+  useEffect(() => {
+    load()
+  }, [load])
+
+  async function createCode(e) {
+    e.preventDefault()
+    setBusy(true)
+    setError(null)
+    try {
+      const days = Number(form.reward_days) || 0
+      const resp = await apiFetch('/admin/referrals', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: form.code,
+          influencer_name: form.influencer_name,
+          owner_email: form.owner_email || null,
+          reward_plan: form.reward_plan && days > 0 ? form.reward_plan : null,
+          reward_days: form.reward_plan ? days : 0,
+          expires_at: form.expires_at || null,
+        }),
+      })
+      if (!resp.ok) throw new Error(await readErrorMessage(resp))
+      setForm(emptyForm)
+      await load()
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function toggle(item) {
+    setBusy(true)
+    setError(null)
+    try {
+      const action = item.disabled_at ? 'enable' : 'disable'
+      const resp = await apiFetch(`/admin/referrals/${encodeURIComponent(item.code)}/${action}`, { method: 'POST' })
+      if (!resp.ok) throw new Error(await readErrorMessage(resp))
+      await load()
+    } catch (e) {
+      setError(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function downloadCsv() {
+    setError(null)
+    try {
+      const resp = await apiFetch('/admin/referrals.csv')
+      if (!resp.ok) throw new Error(await readErrorMessage(resp))
+      const url = URL.createObjectURL(await resp.blob())
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'referrals.csv'
+      link.click()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      setError(e.message)
+    }
+  }
+
+  return (
+    <section className="section-card admin-referrals">
+      <div className="admin-login-logs-header">
+        <h3>{t('admin.referralsTitle')}</h3>
+        <button type="button" className="admin-events-see-all" onClick={downloadCsv}>
+          {t('admin.referralsCsv')}
+        </button>
+      </div>
+      {error && <div className="error admin-error">{error}</div>}
+      {items === null && !error && <div className="app-loading">{t('admin.loading')}</div>}
+      {items && items.length === 0 && <p className="security-panel-hint">{t('admin.referralsEmpty')}</p>}
+      {items && items.length > 0 && (
+        <div className="admin-login-logs-table-wrap">
+          <table className="admin-login-logs-table admin-referrals-table">
+            <thead>
+              <tr>
+                <th>{t('admin.colCode')}</th>
+                <th>{t('admin.colInfluencer')}</th>
+                <th>{t('admin.colReward')}</th>
+                <th>{t('admin.colExpires')}</th>
+                <th className="num">{t('admin.colClicks')}</th>
+                <th className="num">{t('admin.colSignups')}</th>
+                <th className="num">{t('admin.colFlagged')}</th>
+                <th className="num">{t('admin.colConversions')}</th>
+                <th className="num">{t('admin.colRevenue')}</th>
+                <th>{t('admin.colStatus')}</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {items.map((item) => {
+                const status = referralStatus(item, t)
+                return (
+                  <tr key={item.code}>
+                    <td className="admin-referral-code">{item.code}</td>
+                    <td>
+                      {item.influencer_name}
+                      {item.owner_email && <div className="admin-referral-owner">{item.owner_email}</div>}
+                    </td>
+                    <td>{item.reward_plan ? t('admin.rewardValue', { plan: item.reward_plan.toUpperCase(), days: item.reward_days }) : t('admin.noReward')}</td>
+                    <td className="admin-login-logs-date">
+                      {item.expires_at ? new Date(item.expires_at).toLocaleDateString(localeFor(lang)) : t('admin.noExpiry')}
+                    </td>
+                    <td className="num">{item.clicks}</td>
+                    <td className="num">{item.signups}</td>
+                    <td className="num">{item.flagged_signups}</td>
+                    <td className="num">{item.conversions}</td>
+                    <td className="num">{formatRevenue(item.revenue, lang)}</td>
+                    <td><span className={`admin-referral-status admin-referral-status-${status.key}`}>{status.label}</span></td>
+                    <td>
+                      <button type="button" className="admin-events-see-all" disabled={busy} onClick={() => toggle(item)}>
+                        {item.disabled_at ? t('admin.enableCode') : t('admin.disableCode')}
+                      </button>
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <p className="admin-generated-at">{t('admin.referralsNote')}</p>
+
+      <form className="admin-referral-form" onSubmit={createCode}>
+        <h4>{t('admin.newCodeTitle')}</h4>
+        <label>
+          <span>{t('admin.fieldCode')}</span>
+          <input required maxLength={32} value={form.code} onChange={(e) => setForm({ ...form, code: e.target.value.toUpperCase() })} />
+        </label>
+        <label>
+          <span>{t('admin.fieldInfluencer')}</span>
+          <input required maxLength={100} value={form.influencer_name} onChange={(e) => setForm({ ...form, influencer_name: e.target.value })} />
+        </label>
+        <label>
+          <span>{t('admin.fieldOwnerEmail')}</span>
+          <input type="email" maxLength={254} value={form.owner_email} onChange={(e) => setForm({ ...form, owner_email: e.target.value })} />
+        </label>
+        <label>
+          <span>{t('admin.fieldRewardPlan')}</span>
+          <select value={form.reward_plan} onChange={(e) => setForm({ ...form, reward_plan: e.target.value })}>
+            <option value="">{t('admin.noReward')}</option>
+            <option value="pro">PRO</option>
+            <option value="max">MAX</option>
+          </select>
+        </label>
+        <label>
+          <span>{t('admin.fieldRewardDays')}</span>
+          <input type="number" min={0} max={365} disabled={!form.reward_plan} value={form.reward_days} onChange={(e) => setForm({ ...form, reward_days: e.target.value })} />
+        </label>
+        <label>
+          <span>{t('admin.fieldExpires')}</span>
+          <input type="date" value={form.expires_at} onChange={(e) => setForm({ ...form, expires_at: e.target.value })} />
+        </label>
+        <button type="submit" className="login-button" disabled={busy}>
+          {t('admin.createCode')}
+        </button>
+      </form>
+    </section>
+  )
+}
+
 function AdminDashboard({ onLogout, onBack }) {
   const { lang, t } = useLanguage()
   const [data, setData] = useState(null)
@@ -3629,6 +3925,13 @@ function AdminDashboard({ onLogout, onBack }) {
           onClick={() => setTab('prompts')}
         >
           {t('admin.tabPrompts')}
+        </button>
+        <button
+          type="button"
+          className={tab === 'referrals' ? 'active' : ''}
+          onClick={() => setTab('referrals')}
+        >
+          {t('admin.tabReferrals')}
         </button>
       </div>
 
@@ -3705,6 +4008,7 @@ function AdminDashboard({ onLogout, onBack }) {
 
         {tab === 'logins' && <AdminLoginLogs />}
         {tab === 'prompts' && <AdminPromptAnalytics />}
+        {tab === 'referrals' && <AdminReferrals />}
       </div>
     </div>
   )
@@ -3854,6 +4158,58 @@ export default function App() {
   useEffect(() => {
     if (authToken) fetchUsage()
   }, [authToken, fetchUsage])
+
+  // ?ref=CODE 付きのリンクから来たら、コードを30日保存してクリックを記録する(ログイン前でも)
+  useEffect(() => {
+    const code = captureReferralFromUrl()
+    if (!code) return
+    fetch(`${API_ORIGIN}/referral/click`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, device_id: getDeviceId() }),
+    }).catch(() => {})
+  }, [])
+
+  // Apple/Google/GitHub/Microsoftで登録した直後は、保存しておいた招待コードをここで紐づける。
+  // メールで登録した場合は登録時に紐づけ済み(保存分も消してある)。
+  const [referralNotice, setReferralNotice] = useState(null)
+  const referralApplyStarted = useRef(false)
+  useEffect(() => {
+    if (!authToken || termsStatus !== 'accepted' || referralApplyStarted.current) return
+    const code = getPendingReferral()
+    if (!code) return
+    referralApplyStarted.current = true
+    ;(async () => {
+      if (!(await isReferralAllowedHere())) return
+      try {
+        const resp = await apiFetch('/referral/apply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code, device_id: getDeviceId(), platform: referralPlatform() }),
+        })
+        if (resp.ok) {
+          clearPendingReferral()
+          const data = await resp.json()
+          setReferralNotice(
+            data.reward_plan && data.reward_until
+              ? t('topbar.referralAppliedReward', {
+                code: data.code,
+                plan: data.reward_plan.toUpperCase(),
+                date: new Date(data.reward_until).toLocaleDateString(localeFor(lang)),
+              })
+              : t('topbar.referralApplied', { code: data.code })
+          )
+          fetchUsage()
+        } else if ([400, 403, 409].includes(resp.status)) {
+          // 使えないコード・登録から時間が経ったアカウント・登録済みは、再試行しても変わらない
+          clearPendingReferral()
+          if (resp.status === 400) setReferralNotice(t('topbar.referralFailed', { reason: await readErrorMessage(resp) }))
+        }
+      } catch {
+        referralApplyStarted.current = false // 通信エラーは次の機会にやり直す
+      }
+    })()
+  }, [authToken, termsStatus, fetchUsage, lang, t])
 
   // ホーム画面の利用時間グラフ向けに、タブが表示されている間だけ60秒おきに生存確認を送る。
   // Claude APIは呼ばないのでトークンやレート制限への影響はない。
@@ -4469,9 +4825,21 @@ export default function App() {
           {t('topbar.search')}<span className="topbar-kbd">⌘K</span>
         </button>
         {usage && (
-          <span className={`topbar-plan topbar-plan-${usage.plan}`}>{usage.plan === 'free' ? t('topbar.planFree') : usage.plan === 'pro' ? t('topbar.planPro') : t('topbar.planMax')}</span>
+          <span
+            className={`topbar-plan topbar-plan-${usage.plan}`}
+            title={usage.trial_until ? t('topbar.trialUntil', { date: new Date(usage.trial_until).toLocaleDateString(localeFor(lang)) }) : undefined}
+          >
+            {usage.plan === 'free' ? t('topbar.planFree') : usage.plan === 'pro' ? t('topbar.planPro') : t('topbar.planMax')}
+            {usage.trial_until && <span className="topbar-plan-trial"> · {t('topbar.trialBadge')}</span>}
+          </span>
         )}
       </div>
+      {referralNotice && (
+        <div className="referral-notice" role="status">
+          <span>{referralNotice}</span>
+          <button type="button" onClick={() => setReferralNotice(null)} aria-label={t('topbar.dismiss')}>×</button>
+        </div>
+      )}
 
       {channel === 'outline' && (
         <div className="tabbar">
@@ -4674,8 +5042,14 @@ export default function App() {
               </div>
             )}
 
-            {usage?.plan === 'free' ? (
+            {/* 招待特典で体験中の人は、まだ課金していないので無料の人と同じ購入ボタンを出す */}
+            {usage?.plan === 'free' || usage?.trial_until ? (
               <div className="upgrade-buttons">
+                {usage?.trial_until && (
+                  <p className="subscription-notice">
+                    {t('topbar.trialUntil', { date: new Date(usage.trial_until).toLocaleDateString(localeFor(lang)) })}
+                  </p>
+                )}
                 <button
                   type="button"
                   className="upgrade-button"

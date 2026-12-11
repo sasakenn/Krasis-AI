@@ -4,6 +4,7 @@ import hmac
 import io
 import logging
 import os
+import re
 import secrets
 import smtplib
 import time
@@ -25,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
 
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response as PlainResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from ai_agents import (
@@ -51,6 +52,17 @@ from auth import (
 )
 from auth import JWT_SECRET as JWT_SECRET_FOR_PEPPER
 from db import (
+    attach_referral,
+    count_recent_referrals,
+    create_referral_code,
+    get_referral_code,
+    get_user_referral,
+    grant_trial,
+    owner_logged_in_from_ip,
+    record_referral_click,
+    record_referral_payment,
+    referral_stats,
+    set_referral_code_disabled,
     add_token_usage,
     bump_token_version,
     create_code_login,
@@ -358,6 +370,8 @@ CODE_AUTH_RATE_LIMIT_PER_MINUTE = int(os.getenv("CODE_AUTH_RATE_LIMIT_PER_MINUTE
 # 次々とログインコードを送りつける迷惑メール踏み台にできてしまうため。
 # 1つのオフィス/NAT配下から複数ユーザーが使うケースを考慮し、メール単位より緩めにする。
 CODE_AUTH_IP_RATE_LIMIT_PER_MINUTE = int(os.getenv("CODE_AUTH_IP_RATE_LIMIT_PER_MINUTE", "20"))
+# 招待コード: リンクのクリック記録とコード確認を、1つのIPから1分あたり何回まで受け付けるか
+REFERRAL_IP_RATE_LIMIT_PER_MINUTE = int(os.getenv("REFERRAL_IP_RATE_LIMIT_PER_MINUTE", "30"))
 
 # ログインコード/MFAコードの連続失敗によるアカウント一時ロック。
 # 直近LOCKOUT_SECONDSの間にMAX_FAILURES回失敗すると、最後の失敗からLOCKOUT_SECONDSの間は
@@ -736,6 +750,10 @@ class MicrosoftSignInRequest(BaseModel):
 
 class CodeSignupRequest(BaseModel):
     email: str = Field(max_length=254)  # RFC 5321の最大長
+    # 招待コード(任意)。端末IDと利用環境は、招待コードの不正検知と、iPhoneアプリでの特典の扱いに使う
+    referral_code: Optional[str] = Field(default=None, max_length=64)
+    device_id: Optional[str] = Field(default=None, max_length=64)
+    platform: Optional[str] = Field(default=None, max_length=16)
 
 
 class CodeLoginRequest(BaseModel):
@@ -1199,14 +1217,22 @@ def auth_code_signup(payload: CodeSignupRequest, request: Request):
     _enforce_code_auth_ip_rate_limit(_client_ip(request))
     _require_mail_configured()
 
+    # 招待コードは、アカウントを作る前に確かめる(間違いを登録前に直してもらうため)
+    referral = _validate_referral_code(payload.referral_code) if (payload.referral_code or "").strip() else None
+    if referral and (referral.get("owner_email") or "").lower() == email.lower():
+        raise HTTPException(status_code=400, detail="ご自身の招待コードは使えません。")
+
     code = _generate_login_code()
     existing = get_code_login_by_email(email)
     if existing:
+        # 既存のアカウントには招待コードを付けない(登録済みかどうかを外に漏らさないよう、黙って無視する)
         update_code_login_hash(existing["user_id"], _hash_code(code))
     else:
         user_id = f"code:{uuid.uuid4().hex}"
         create_code_login(user_id, email, _hash_code(code))
         upsert_user(user_id, email)
+        if referral:
+            _apply_referral(user_id, email, referral, request, payload.device_id, payload.platform)
 
     _send_login_code_email(
         email,
@@ -2141,6 +2167,259 @@ def activity_summary(granularity: str = "day", user_id: str = Depends(get_curren
     return {"granularity": granularity, "items": get_activity_summary(user_id, granularity)}
 
 
+
+# --- 招待コード(インフルエンサー施策の効果測定) ---
+# 流れ: ?ref=CODE のリンク → クリックを記録し、コードを端末に30日保存 → 新規登録時(メール)または
+# 登録直後のログイン時(Apple/Google等)にユーザーへ紐づけ → 支払いのWebhookで有料転換と売上を記録。
+REFERRAL_CODE_PATTERN = re.compile(r"^[A-Z0-9_-]{3,32}$")
+# 登録から何時間以内のアカウントなら招待コードを付けられるか(既存ユーザーが後から特典だけ取るのを防ぐ)
+REFERRAL_APPLY_WINDOW_HOURS = int(os.getenv("REFERRAL_APPLY_WINDOW_HOURS", "24"))
+# 同じIP・同じ端末から24時間にこの件数以上の招待登録があれば「要注意」として特典を付けない
+REFERRAL_BURST_LIMIT = int(os.getenv("REFERRAL_BURST_LIMIT", "3"))
+# iPhoneアプリでの招待コード入力と特典。Appleの審査で問題になったら、アプリを作り直さずに0で止められる
+REFERRAL_IN_IOS_APP = os.getenv("REFERRAL_ALLOW_IN_IOS_APP", "1").strip() != "0"
+REFERRAL_REWARD_PLANS = ("pro", "max")
+
+
+def normalize_referral_code(raw: Optional[str]) -> str:
+    return (raw or "").strip().upper()
+
+
+def _referral_ip_hash(ip_address: str) -> Optional[str]:
+    """IPアドレスは生の値を残さず、サーバーの秘密値を混ぜたハッシュにして比較だけに使う。"""
+    if not ip_address:
+        return None
+    return hmac.new(f"referral:{JWT_SECRET_FOR_PEPPER}".encode(), ip_address.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _clean_device_id(raw: Optional[str]) -> Optional[str]:
+    value = (raw or "").strip()
+    return value if re.fullmatch(r"[A-Za-z0-9-]{8,64}", value) else None
+
+
+def _validate_referral_code(raw: Optional[str]) -> dict:
+    """コードが使えるか確かめ、使えなければ理由が分かるメッセージの400を返す。"""
+    code = normalize_referral_code(raw)
+    if not REFERRAL_CODE_PATTERN.match(code):
+        raise HTTPException(status_code=400, detail="招待コードの形式が正しくありません(英数字3〜32文字)。")
+    record = get_referral_code(code)
+    if not record:
+        raise HTTPException(status_code=400, detail="この招待コードは存在しません。入力内容を確認してください。")
+    if record["disabled_at"]:
+        raise HTTPException(status_code=400, detail="この招待コードは現在使えません。")
+    if record["expires_at"]:
+        expires = datetime.fromisoformat(record["expires_at"])
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if expires <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=400, detail="この招待コードは有効期限が切れています。")
+    return record
+
+
+def _apply_referral(
+    user_id: str,
+    email: Optional[str],
+    referral: dict,
+    request: Request,
+    device_id: Optional[str],
+    platform: Optional[str],
+) -> dict:
+    """検証済みのコードをユーザーに紐づけ、不正の疑いがなければ特典を付ける。"""
+    if referral.get("owner_email") and email and referral["owner_email"].lower() == email.strip().lower():
+        raise HTTPException(status_code=400, detail="ご自身の招待コードは使えません。")
+
+    ip_address = _client_ip(request)
+    ip_hash = _referral_ip_hash(ip_address)
+    device = _clean_device_id(device_id)
+
+    # 不正の疑い: 持ち主が使っているIPからの登録(自己紹介)、同じIP・端末からの短時間の大量登録。
+    # 疑いがあっても登録数には数える(管理画面で確認できるよう)が、特典は付けない。
+    flag = None
+    if referral.get("owner_email") and owner_logged_in_from_ip(referral["owner_email"], ip_address):
+        flag = "owner_ip"
+    elif ip_hash and count_recent_referrals(ip_hash=ip_hash) >= REFERRAL_BURST_LIMIT:
+        flag = "ip_burst"
+    elif device and count_recent_referrals(device_id=device) >= REFERRAL_BURST_LIMIT:
+        flag = "device_burst"
+
+    if not attach_referral(user_id, referral["code"], ip_hash, device, flag):
+        raise HTTPException(status_code=409, detail="招待コードは、すでに登録済みです(1人1回まで)。")
+
+    result = {"code": referral["code"], "reward_plan": None, "reward_until": None}
+    is_ios = (platform or "").lower() == "ios"
+    if flag:
+        logger.warning("招待コードの登録を要注意として記録しました: code=%s flag=%s", referral["code"], flag)
+    elif referral.get("reward_plan") in REFERRAL_REWARD_PLANS and referral.get("reward_days", 0) > 0 and (
+        REFERRAL_IN_IOS_APP or not is_ios
+    ):
+        until = (datetime.now(timezone.utc) + timedelta(days=int(referral["reward_days"]))).isoformat()
+        grant_trial(user_id, referral["reward_plan"], until)
+        result.update(reward_plan=referral["reward_plan"], reward_until=until)
+    return result
+
+
+class ReferralClickRequest(BaseModel):
+    code: str = Field(max_length=64)
+    device_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class ReferralApplyRequest(BaseModel):
+    code: str = Field(max_length=64)
+    device_id: Optional[str] = Field(default=None, max_length=64)
+    platform: Optional[str] = Field(default=None, max_length=16)
+
+
+class ReferralCreateRequest(BaseModel):
+    code: str = Field(max_length=64)
+    influencer_name: str = Field(min_length=1, max_length=100)
+    owner_email: Optional[str] = Field(default=None, max_length=254)
+    reward_plan: Optional[str] = Field(default=None, max_length=16)
+    reward_days: int = Field(default=0, ge=0, le=365)
+    expires_at: Optional[str] = Field(default=None, max_length=40)
+
+
+def _enforce_referral_ip_rate_limit(request: Request) -> None:
+    ip_address = _client_ip(request)
+    if ip_address:
+        _enforce_rate_limit(
+            "referral-ip", ip_address, REFERRAL_IP_RATE_LIMIT_PER_MINUTE, "リクエストが多すぎます。しばらく待って再試行してください。"
+        )
+
+
+@app.get("/referral/config")
+def referral_config():
+    """画面側で、iPhoneアプリに招待コード欄を出すかどうかを決めるための設定。"""
+    return {"ios_enabled": REFERRAL_IN_IOS_APP}
+
+
+@app.post("/referral/click")
+def referral_click(payload: ReferralClickRequest, request: Request):
+    """?ref=CODE 付きのリンクが開かれたことを記録する(ログイン不要)。使えないコードは記録しない。"""
+    _enforce_referral_ip_rate_limit(request)
+    try:
+        record = _validate_referral_code(payload.code)
+    except HTTPException as exc:
+        return {"valid": False, "detail": exc.detail}
+    record_referral_click(record["code"], _referral_ip_hash(_client_ip(request)), _clean_device_id(payload.device_id))
+    return {"valid": True, "code": record["code"]}
+
+
+@app.get("/referral/validate")
+def referral_validate(code: str, request: Request):
+    """新規登録画面で、入力された招待コードが使えるかと、特典の内容を返す(ログイン不要)。"""
+    _enforce_referral_ip_rate_limit(request)
+    record = _validate_referral_code(code)
+    return {"code": record["code"], "reward_plan": record["reward_plan"], "reward_days": record["reward_days"]}
+
+
+@app.post("/referral/apply")
+def referral_apply(payload: ReferralApplyRequest, request: Request, user_id: str = Depends(get_current_user)):
+    """Apple/Google/GitHub/Microsoftで登録した直後に、保存しておいた招待コードを紐づける。"""
+    _enforce_referral_ip_rate_limit(request)
+    user = get_user_referral(user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="ユーザーが見つかりません")
+    if user["referral_code"]:
+        raise HTTPException(status_code=409, detail="招待コードは、すでに登録済みです(1人1回まで)。")
+    created = datetime.fromisoformat(user["created_at"])
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) - created > timedelta(hours=REFERRAL_APPLY_WINDOW_HOURS):
+        raise HTTPException(status_code=403, detail="招待コードは、新規登録したときにだけ使えます。")
+    referral = _validate_referral_code(payload.code)
+    return _apply_referral(user_id, user["email"], referral, request, payload.device_id, payload.platform)
+
+
+@app.get("/admin/referrals")
+def admin_referrals(_admin_user_id: str = Depends(require_admin)):
+    return {"items": referral_stats()}
+
+
+@app.post("/admin/referrals", status_code=201)
+def admin_referrals_create(payload: ReferralCreateRequest, _admin_user_id: str = Depends(require_admin)):
+    code = normalize_referral_code(payload.code)
+    if not REFERRAL_CODE_PATTERN.match(code):
+        raise HTTPException(status_code=400, detail="コードは英数字・ハイフン・アンダースコアの3〜32文字にしてください。")
+    if payload.reward_plan and payload.reward_plan not in REFERRAL_REWARD_PLANS:
+        raise HTTPException(status_code=400, detail="特典のプランは pro か max を指定してください。")
+    if bool(payload.reward_plan) != bool(payload.reward_days):
+        raise HTTPException(status_code=400, detail="特典を付ける場合は、プランと日数の両方を指定してください。")
+    expires_at = None
+    if payload.expires_at:
+        try:
+            expires = datetime.fromisoformat(payload.expires_at)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="有効期限の形式が正しくありません(例: 2027-03-31)。") from exc
+        if expires.tzinfo is None:
+            # 日付だけの指定は、その日の終わり(日本時間)まで有効にする
+            if len(payload.expires_at.strip()) <= 10:
+                expires = expires + timedelta(days=1)
+            expires = expires.replace(tzinfo=timezone(timedelta(hours=9)))
+        expires_at = expires.astimezone(timezone.utc).isoformat()
+    owner_email = (payload.owner_email or "").strip().lower() or None
+    if not create_referral_code(code, payload.influencer_name.strip(), owner_email, payload.reward_plan, payload.reward_days, expires_at):
+        raise HTTPException(status_code=409, detail="同じコードがすでにあります。")
+    return get_referral_code(code)
+
+
+@app.post("/admin/referrals/{code}/disable")
+def admin_referrals_disable(code: str, _admin_user_id: str = Depends(require_admin)):
+    if not set_referral_code_disabled(normalize_referral_code(code), True):
+        raise HTTPException(status_code=404, detail="コードが見つかりません")
+    return get_referral_code(normalize_referral_code(code))
+
+
+@app.post("/admin/referrals/{code}/enable")
+def admin_referrals_enable(code: str, _admin_user_id: str = Depends(require_admin)):
+    if not set_referral_code_disabled(normalize_referral_code(code), False):
+        raise HTTPException(status_code=404, detail="コードが見つかりません")
+    return get_referral_code(normalize_referral_code(code))
+
+
+@app.get("/admin/referrals.csv")
+def admin_referrals_csv(_admin_user_id: str = Depends(require_admin)):
+    """コードごとの集計をCSVで返す(Excelで文字化けしないよう、先頭にBOMを付ける)。"""
+    import csv
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        ["code", "influencer_name", "owner_email", "reward_plan", "reward_days", "expires_at", "disabled_at",
+         "clicks", "signups", "flagged_signups", "paid_conversions", "conversion_rate", "revenue"]
+    )
+    for item in referral_stats():
+        rate = f"{item['conversions'] / item['signups']:.1%}" if item["signups"] else ""
+        revenue = " / ".join(f"{cur} {amount:g}" for cur, amount in sorted(item["revenue"].items()))
+        writer.writerow(
+            [item["code"], item["influencer_name"], item["owner_email"] or "", item["reward_plan"] or "",
+             item["reward_days"], item["expires_at"] or "", item["disabled_at"] or "",
+             item["clicks"], item["signups"], item["flagged_signups"], item["conversions"], rate, revenue]
+        )
+    return PlainResponse(
+        content="﻿" + buf.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="referrals.csv"'},
+    )
+
+
+# 小数点のない通貨(Stripeの金額が最小単位=そのままの額で届く)
+_ZERO_DECIMAL_CURRENCIES = {"jpy", "krw", "vnd", "clp", "pyg", "xof", "xaf", "ugx", "rwf", "kmf", "gnf", "djf", "bif", "mga", "vuv", "xpf"}
+
+
+def _record_stripe_referral_payment(event: Any, data: dict) -> None:
+    """Stripeの支払い完了(invoice.paid)を、招待経由のユーザーなら有料転換・売上として記録する。"""
+    customer_id = data.get("customer")
+    user_id = get_user_id_by_stripe_customer(customer_id) if customer_id else None
+    amount_paid = data.get("amount_paid") or 0
+    if not user_id or amount_paid <= 0:
+        return
+    currency = (data.get("currency") or "").lower()
+    amount = amount_paid if currency in _ZERO_DECIMAL_CURRENCIES else amount_paid / 100
+    source = "stripe" if event.get("livemode") else "stripe_test"
+    plan = get_or_create_entitlement(user_id).get("plan")
+    record_referral_payment(f"stripe:{data.get('id') or event.get('id')}", user_id, source, plan, amount, currency)
+
+
 @app.post("/billing/checkout")
 def billing_checkout(payload: CheckoutRequest, user_id: str = Depends(get_current_user)):
     """指定プランへのアップグレード用に、Stripe Checkoutのセッションを作成してURLを返す。"""
@@ -2244,6 +2523,9 @@ async def billing_webhook(request: Request):
         if user_id and plan and data.get("status") in ("active", "trialing"):
             set_plan(user_id, plan, "stripe")
 
+    elif event_type in ("invoice.paid", "invoice.payment_succeeded"):
+        _record_stripe_referral_payment(event, data)
+
     elif event_type == "customer.subscription.deleted":
         customer_id = data.get("customer")
         user_id = get_user_id_by_stripe_customer(customer_id) if customer_id else None
@@ -2320,6 +2602,11 @@ async def revenuecat_webhook(request: Request):
         if plan:
             set_plan(user_id, plan, "apple")
         logger.warning("RevenueCat webhook: type=%s product=%s plan=%s", event_type, product_id, plan)
+        # 招待経由のユーザーなら、有料転換・売上として記録する(サンドボックスの購入は集計から除く)
+        price = event.get("price_in_purchased_currency")
+        if event.get("id") and isinstance(price, (int, float)) and price > 0:
+            source = "apple_sandbox" if str(event.get("environment", "")).upper() == "SANDBOX" else "apple"
+            record_referral_payment(f"revenuecat:{event['id']}", user_id, source, plan, float(price), event.get("currency"))
     elif event_type == "EXPIRATION":
         # Appleでの契約が切れた時だけfreeに戻す(Stripe契約を巻き込まない)
         if get_or_create_entitlement(user_id).get("plan_source") == "apple":

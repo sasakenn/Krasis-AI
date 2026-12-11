@@ -302,6 +302,15 @@ function mockFetch({
       if (result) return result
     }
 
+    if (url === '/referral/apply' && method === 'POST') {
+      const { code } = JSON.parse(options.body)
+      return Promise.resolve(jsonResponse({ code, reward_plan: 'pro', reward_until: '2026-12-20T00:00:00+00:00' }))
+    }
+
+    if (url === '/referral/click' && method === 'POST') {
+      return Promise.resolve(jsonResponse({ valid: true }))
+    }
+
     const response = generateResponses[call]
     call += 1
     return Promise.resolve(response)
@@ -1029,3 +1038,69 @@ describe('getMicrosoftRedirectUri', () => {
     expect(getMicrosoftRedirectUri()).toBe(window.location.origin)
   })
 })
+
+describe('Referral codes', () => {
+  it('prefills the saved invite code on sign-up and sends it with the request', async () => {
+    localStorage.removeItem('paper-assistant-token')
+    localStorage.setItem('thynora-ref', JSON.stringify({ code: 'DAIN01', savedAt: Date.now() }))
+    renderApp()
+
+    const referralInput = await screen.findByPlaceholderText('招待コード(任意)')
+    expect(referralInput).toHaveValue('DAIN01')
+    fireEvent.change(screen.getByPlaceholderText('メールアドレス'), { target: { value: 'fan@example.com' } })
+    fireEvent.click(screen.getByRole('button', { name: 'メールで登録してログインコードを発行' }))
+
+    await waitFor(() => expect(screen.getByPlaceholderText('12桁のログインコード')).toBeInTheDocument())
+    const signupCall = global.fetch.mock.calls.find(([url]) => url === '/auth/code/signup')
+    const body = JSON.parse(signupCall[1].body)
+    expect(body.referral_code).toBe('DAIN01')
+    expect(body.platform).toBe('web')
+    expect(body.device_id).toBeTruthy()
+    // 登録時にサーバーが紐づけたので、端末の保存分は消える(登録後に二重に送らない)
+    expect(localStorage.getItem('thynora-ref')).toBeNull()
+  })
+
+  it('does not send a referral code when the field is empty', async () => {
+    localStorage.removeItem('paper-assistant-token')
+    renderApp()
+
+    await screen.findByPlaceholderText('招待コード(任意)')
+    fireEvent.change(screen.getByPlaceholderText('メールアドレス'), { target: { value: 'plain@example.com' } })
+    fireEvent.click(screen.getByRole('button', { name: 'メールで登録してログインコードを発行' }))
+
+    await waitFor(() => expect(screen.getByPlaceholderText('12桁のログインコード')).toBeInTheDocument())
+    const body = JSON.parse(global.fetch.mock.calls.find(([url]) => url === '/auth/code/signup')[1].body)
+    expect(body).toEqual({ email: 'plain@example.com' })
+  })
+
+  it('applies a saved code after signing in with another provider and shows the reward', async () => {
+    localStorage.setItem('thynora-ref', JSON.stringify({ code: 'DAIN01', savedAt: Date.now() }))
+    renderApp()
+
+    expect(await screen.findByText(/招待コード DAIN01 を登録しました。PROを/)).toBeInTheDocument()
+    const applyCall = global.fetch.mock.calls.find(([url]) => url === '/referral/apply')
+    expect(JSON.parse(applyCall[1].body)).toMatchObject({ code: 'DAIN01', platform: 'web' })
+    expect(localStorage.getItem('thynora-ref')).toBeNull()
+  })
+
+  it('forgets a saved code that is older than 30 days', async () => {
+    const old = Date.now() - 31 * 24 * 60 * 60 * 1000
+    localStorage.setItem('thynora-ref', JSON.stringify({ code: 'DAIN01', savedAt: old }))
+    renderApp()
+
+    await screen.findByText('今日は何をしますか?')
+    expect(global.fetch.mock.calls.some(([url]) => url === '/referral/apply')).toBe(false)
+    expect(localStorage.getItem('thynora-ref')).toBeNull()
+  })
+
+  it('shows the trial badge and keeps the purchase buttons during a referral trial', async () => {
+    mockFetch({ usage: { ...DEFAULT_USAGE, plan: 'pro', trial_until: '2026-12-20T00:00:00+00:00' } })
+    const { container } = renderApp()
+
+    await waitFor(() => expect(container.querySelector('.topbar-plan-trial')).toHaveTextContent('体験中'))
+    expect(screen.getByText(/まで無料体験中/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Proにアップグレード' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '解約・プラン管理' })).not.toBeInTheDocument()
+  })
+})
+
