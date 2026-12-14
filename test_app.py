@@ -703,7 +703,7 @@ def test_admin_overview_returns_aggregate_stats_for_admin_user():
     assert resp.status_code == 200
     body = resp.json()
     assert body["users"]["total"] >= 1
-    assert set(body["plans"].keys()) == {"free", "pro", "max", "paying"}
+    assert set(body["plans"].keys()) == {"free", "pro", "max", "guest", "paying"}
     assert "tokens_used_this_period" in body["usage"]
     assert set(body["generations"].keys()) == {"total", "last_7d", "last_30d"}
     assert isinstance(body["recent_security_events"], list)

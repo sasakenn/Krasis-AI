@@ -20,7 +20,7 @@ import {
 import { AI_LANGUAGE_NAMES, LANGUAGES, getStoredLanguage, localeFor, useLanguage } from './i18n'
 import itoMascot from './assets/ito-mascot.png'
 import { isAppleSignInAvailable, requestAppleIdentityToken } from './appleSignIn'
-import { SUBSCRIPTIONS_URL, describePurchaseError, isIapAvailable, isIosNativeApp, isNativeApp, purchasePlan, restorePurchases } from './iap'
+import { SUBSCRIPTIONS_URL, describePurchaseError, getPlanPrices, isIapAvailable, isIosNativeApp, isNativeApp, purchasePlan, restorePurchases } from './iap'
 import { captureReferralFromUrl, clearPendingReferral, getDeviceId, getPendingReferral, normalizeReferralCode, savePendingReferral } from './referral'
 
 const PRIVACY_POLICY_URL = 'https://krasis.xyz/legal/privacy/'
@@ -148,6 +148,10 @@ function apiFetch(url, options = {}) {
     return resp
   })
 }
+
+// Web版の価格(税込・月額。Stripeの価格と同じ)。iPhoneアプリではApp Storeの価格を表示する。
+const WEB_PLAN_PRICES = { pro: '¥1,399', max: '¥3,299' }
+const ACCOUNT_DELETED_FLAG = 'thynora-account-deleted'
 
 // iPhoneアプリでは、サーバーの設定(REFERRAL_ALLOW_IN_IOS_APP)で招待コードを止められる。
 // 設定を取れなかったときは、出さない側に倒す(審査への影響を避けるため)。
@@ -427,6 +431,33 @@ function LoginScreen({ onToken, initialMfaToken, initialError }) {
   const [codeInput, setCodeInput] = useState('')
   const [codeLoading, setCodeLoading] = useState(false)
   const [codeAuthNotice, setCodeAuthNotice] = useState(null)
+  const [guestLoading, setGuestLoading] = useState(false)
+  // アカウント削除の直後は、削除が完了したことをログイン画面で伝える(審査要件: 削除完了まで示す)
+  const [accountDeletedNotice] = useState(() => {
+    try {
+      const flag = sessionStorage.getItem(ACCOUNT_DELETED_FLAG)
+      sessionStorage.removeItem(ACCOUNT_DELETED_FLAG)
+      return Boolean(flag)
+    } catch {
+      return false
+    }
+  })
+
+  // 登録せずに試す(ゲスト)。メールアドレスなしでセッションを発行する
+  async function handleGuestStart() {
+    setError(null)
+    setGuestLoading(true)
+    try {
+      const resp = await fetch(`${API_ORIGIN}/auth/guest`, { method: 'POST' })
+      if (!resp.ok) throw new Error(await readErrorMessage(resp))
+      const data = await resp.json()
+      onToken(data.token)
+    } catch (err) {
+      setError(String(err))
+    } finally {
+      setGuestLoading(false)
+    }
+  }
   // 招待コード(任意)。?ref= のリンクから来た場合は、保存しておいたコードが最初から入る
   const [referralCode, setReferralCode] = useState(() => getPendingReferral() || '')
   const [referralAllowed, setReferralAllowed] = useState(!isIosNativeApp())
@@ -727,8 +758,14 @@ function LoginScreen({ onToken, initialMfaToken, initialError }) {
         <BrandLockup className="sidebar-brand" />
         <LanguageSwitcher className="login-language-switcher" />
         <p className="login-subtitle">{t('login.subtitle')}</p>
+        {accountDeletedNotice && <p className="login-notice" role="status">{t('login.accountDeleted')}</p>}
 
         <div className="login-options">
+          <button type="button" className="login-button login-guest-button" onClick={handleGuestStart} disabled={guestLoading}>
+            {guestLoading ? t('common.loadingEllipsis') : t('login.guestTry')}
+          </button>
+          <small className="login-hint">{t('login.guestHint')}</small>
+
           {/* Googleはアプリ内の画面(WebView)でのログインを許可していない(白い画面で止まる)ため、
               ネイティブアプリでは出さない。Web版・デスクトップ版でのみ表示する。 */}
           {isNativeApp() ? null : googleClientId ? (
@@ -2983,6 +3020,8 @@ function formatEventType(type, t) {
     mfa_confirm_failed: 'security.eventMfaConfirmFailed',
     mfa_disable_failed: 'security.eventMfaDisableFailed',
     logout_all: 'security.eventLogoutAll',
+    guest_created: 'security.eventGuestCreated',
+    account_deleted: 'security.eventAccountDeleted',
   }
   return labelKeys[type] ? t(labelKeys[type]) : type
 }
@@ -2993,8 +3032,13 @@ function loginEventBadgeClass(type) {
   return 'login-badge-neutral'
 }
 
-function SecuritySettings({ onClose, onTokenRefresh }) {
+function SecuritySettings({ onClose, onTokenRefresh, focusDelete = false }) {
   const { lang, t } = useLanguage()
+  // メニューの「アカウントを削除」から開いたときは、削除の欄までスクロールする
+  const deleteSectionRef = useRef(null)
+  useEffect(() => {
+    if (focusDelete) deleteSectionRef.current?.scrollIntoView?.({ block: 'center' })
+  }, [focusDelete])
   const [status, setStatus] = useState(null) // { enabled, pending }
   const [secret, setSecret] = useState(null)
   const [otpauthUrl, setOtpauthUrl] = useState(null)
@@ -3080,6 +3124,11 @@ function SecuritySettings({ onClose, onTokenRefresh }) {
     try {
       const resp = await apiFetch('/me', { method: 'DELETE' })
       if (!resp.ok) throw new Error(await readErrorMessage(resp))
+      try {
+        sessionStorage.setItem(ACCOUNT_DELETED_FLAG, '1')
+      } catch {
+        // 表示できなくても削除は完了している
+      }
       onTokenRefresh?.(null)
     } catch (err) {
       setError(String(err))
@@ -3206,7 +3255,7 @@ function SecuritySettings({ onClose, onTokenRefresh }) {
         </button>
       </section>
 
-      <section className="security-panel-section">
+      <section className={`security-panel-section${focusDelete ? ' security-panel-section-focus' : ''}`} ref={deleteSectionRef}>
         <h4>{t('security.deleteTitle')}</h4>
         <p className="security-panel-hint">{t('security.deleteHint')}</p>
         <button
@@ -3653,6 +3702,25 @@ function AdminPromptAnalytics() {
 // 運営者向け管理ダッシュボード(/admin)。app.py側の/admin/overviewが
 // ADMIN_EMAILS/ADMIN_USER_IDSに該当しないユーザーには403を返すので、
 // その場合はここでエラーメッセージだけを表示する。
+// 審査要件(3.1.2): 購入ボタンの近くに、プラン名・期間・価格を示す
+function PlanOffers({ prices, plans }) {
+  const { t } = useLanguage()
+  const names = { pro: 'Pro', max: 'Max' }
+  return (
+    <div className="plan-offers">
+      <p className="plan-offers-title">{t('sidebar.plansTitle')}</p>
+      <ul>
+        {plans.map((plan) => (
+          <li key={plan}>
+            <b>{names[plan]}</b>
+            <span>{t('sidebar.planOffer', { price: prices?.[plan] || WEB_PLAN_PRICES[plan] })}</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 function referralStatus(item, t) {
   if (item.disabled_at) return { key: 'disabled', label: t('admin.statusDisabled') }
   if (item.expires_at && new Date(item.expires_at) <= new Date()) return { key: 'expired', label: t('admin.statusExpired') }
@@ -4128,6 +4196,7 @@ export default function App() {
   }, [])
 
   function handleLogout() {
+    if (usage?.is_guest && !window.confirm(t('sidebar.guestLogoutConfirm'))) return
     setAuthToken(null)
   }
 
@@ -4173,9 +4242,26 @@ export default function App() {
   // Apple/Google/GitHub/Microsoftで登録した直後は、保存しておいた招待コードをここで紐づける。
   // メールで登録した場合は登録時に紐づけ済み(保存分も消してある)。
   const [referralNotice, setReferralNotice] = useState(null)
+
+  // 購入ボタンの近くに出す価格。iPhoneアプリではApp Storeの価格(国・通貨に合わせたもの)に置き換える
+  const [planPrices, setPlanPrices] = useState(WEB_PLAN_PRICES)
+  useEffect(() => {
+    if (!isIapAvailable() || !usage?.user_id) return
+    let cancelled = false
+    getPlanPrices(usage.user_id)
+      .then((prices) => {
+        if (!cancelled && Object.keys(prices).length > 0) setPlanPrices((prev) => ({ ...prev, ...prices }))
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+  }, [usage?.user_id])
   const referralApplyStarted = useRef(false)
   useEffect(() => {
     if (!authToken || termsStatus !== 'accepted' || referralApplyStarted.current) return
+    // ゲストには付けない(保存したまま、あとで登録したときに使う)
+    if (!usage || usage.is_guest) return
     const code = getPendingReferral()
     if (!code) return
     referralApplyStarted.current = true
@@ -4209,7 +4295,7 @@ export default function App() {
         referralApplyStarted.current = false // 通信エラーは次の機会にやり直す
       }
     })()
-  }, [authToken, termsStatus, fetchUsage, lang, t])
+  }, [authToken, termsStatus, usage, fetchUsage, lang, t])
 
   // ホーム画面の利用時間グラフ向けに、タブが表示されている間だけ60秒おきに生存確認を送る。
   // Claude APIは呼ばないのでトークンやレート制限への影響はない。
@@ -4829,7 +4915,7 @@ export default function App() {
             className={`topbar-plan topbar-plan-${usage.plan}`}
             title={usage.trial_until ? t('topbar.trialUntil', { date: new Date(usage.trial_until).toLocaleDateString(localeFor(lang)) }) : undefined}
           >
-            {usage.plan === 'free' ? t('topbar.planFree') : usage.plan === 'pro' ? t('topbar.planPro') : t('topbar.planMax')}
+            {usage.plan === 'guest' ? t('topbar.planGuest') : usage.plan === 'free' ? t('topbar.planFree') : usage.plan === 'pro' ? t('topbar.planPro') : t('topbar.planMax')}
             {usage.trial_until && <span className="topbar-plan-trial"> · {t('topbar.trialBadge')}</span>}
           </span>
         )}
@@ -5043,8 +5129,10 @@ export default function App() {
             )}
 
             {/* 招待特典で体験中の人は、まだ課金していないので無料の人と同じ購入ボタンを出す */}
-            {usage?.plan === 'free' || usage?.trial_until ? (
+            {usage?.is_guest && <p className="subscription-notice guest-notice">{t('sidebar.guestNotice')}</p>}
+            {usage?.plan === 'free' || usage?.plan === 'guest' || usage?.trial_until ? (
               <div className="upgrade-buttons">
+                <PlanOffers prices={planPrices} plans={['pro', 'max']} />
                 {usage?.trial_until && (
                   <p className="subscription-notice">
                     {t('topbar.trialUntil', { date: new Date(usage.trial_until).toLocaleDateString(localeFor(lang)) })}
@@ -5090,6 +5178,7 @@ export default function App() {
             ) : (
               usage && (
                 <div className="upgrade-buttons">
+                  {usage.plan === 'pro' && <PlanOffers prices={planPrices} plans={['max']} />}
                   {usage.plan === 'pro' && (
                     <button
                       type="button"
@@ -5139,6 +5228,10 @@ export default function App() {
             <button type="button" className="security-settings-button" aria-label={`🔒 ${t('sidebar.securitySettings')}`} onClick={() => setShowSecurityPanel(true)}>
               <ShieldCheck aria-hidden="true" /> {t('sidebar.securitySettings')}
             </button>
+            {/* 審査要件(5.1.1(v)): アカウント削除をメニューから直接始められるようにする */}
+            <button type="button" className="security-settings-button" onClick={() => setShowSecurityPanel('delete')}>
+              <Trash2 aria-hidden="true" /> {t('sidebar.deleteAccount')}
+            </button>
             <button type="button" className="logout-button" onClick={handleLogout}>
               {t('sidebar.logout')}
             </button>
@@ -5149,7 +5242,11 @@ export default function App() {
         {showSecurityPanel && (
           <div className="security-panel-overlay" onClick={() => setShowSecurityPanel(false)}>
             <div onClick={(e) => e.stopPropagation()}>
-              <SecuritySettings onClose={() => setShowSecurityPanel(false)} onTokenRefresh={setAuthToken} />
+              <SecuritySettings
+                onClose={() => setShowSecurityPanel(false)}
+                onTokenRefresh={setAuthToken}
+                focusDelete={showSecurityPanel === 'delete'}
+              />
             </div>
           </div>
         )}

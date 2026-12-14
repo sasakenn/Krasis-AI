@@ -693,11 +693,14 @@ def set_plan(user_id: str, plan: str, source: str | None = None) -> None:
 
     sourceは課金元('stripe'/'apple')。freeに戻す時は課金元を空にする。
     """
+    # ゲスト(登録せずに試している人)は、課金が終わってもfreeではなくゲストの量に戻す
+    if plan == DEFAULT_PLAN and user_id.startswith("guest:"):
+        plan = "guest"
     get_or_create_entitlement(user_id)
     with _connect() as conn:
         conn.execute(
             "UPDATE entitlements SET plan = ?, plan_source = ? WHERE user_id = ?",
-            (plan, None if plan == "free" else source, user_id),
+            (plan, None if plan in (DEFAULT_PLAN, "guest") else source, user_id),
         )
 
 
@@ -1236,6 +1239,7 @@ def get_admin_overview() -> dict:
             "free": plan_counts.get("free", 0),
             "pro": plan_counts.get("pro", 0),
             "max": plan_counts.get("max", 0),
+            "guest": plan_counts.get("guest", 0),
             "paying": paying_users,
         },
         "usage": {
@@ -1654,4 +1658,17 @@ def referral_stats() -> list[dict]:
             }
         )
     return items
+
+
+def count_security_events_from_ip(event_type: str, ip_address: str, hours: int = 24) -> int:
+    """直近hours時間に、同じIPから記録された種類event_typeの事象の件数(ゲスト作成の上限判定に使う)。"""
+    if not ip_address:
+        return 0
+    since = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM security_events WHERE event_type = ? AND ip_address = ? AND created_at >= ?",
+            (event_type, ip_address, since),
+        ).fetchone()
+    return int(row["n"])
 

@@ -68,6 +68,19 @@ export async function purchasePlan(plan, userId) {
   }
 }
 
+// App Storeに登録した価格(端末の国・通貨で表示される)を、プランごとに返す。例: { pro: '¥1,399', max: '¥3,299' }
+// 審査要件(3.1.2): 購入ボタンの近くに、プラン名・期間・価格を示す。取れなかったプランは含めない。
+export async function getPlanPrices(userId) {
+  const Purchases = await ensureConfigured(userId)
+  const { current } = await Purchases.getOfferings()
+  const prices = {}
+  for (const [plan, identifier] of Object.entries(PLAN_PACKAGE_IDENTIFIERS)) {
+    const aPackage = current?.availablePackages?.find((p) => p.identifier === identifier)
+    if (aPackage?.product?.priceString) prices[plan] = aPackage.product.priceString
+  }
+  return prices
+}
+
 // 購入済みの契約を復元する(機種変更・再インストール後。アプリストアの審査で必須)。
 export async function restorePurchases(userId) {
   const Purchases = await ensureConfigured(userId)

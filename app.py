@@ -52,6 +52,7 @@ from auth import (
 )
 from auth import JWT_SECRET as JWT_SECRET_FOR_PEPPER
 from db import (
+    count_security_events_from_ip,
     attach_referral,
     count_recent_referrals,
     create_referral_code,
@@ -442,7 +443,15 @@ TASK_REMINDER_POLL_SECONDS = int(os.getenv("TASK_REMINDER_POLL_SECONDS", "60"))
 AI_AGENTS_REPORT_POLL_SECONDS = int(os.getenv("AI_AGENTS_REPORT_POLL_SECONDS", "300"))
 
 # 月額プランごとのトークン枠(仮の数値)。従来値の25%(75%減)で運用。
-PLAN_TOKEN_QUOTAS: Dict[str, int] = {"free": 50_000, "pro": 300_000, "max": 1_500_000}
+PLAN_TOKEN_QUOTAS: Dict[str, int] = {
+    "free": 50_000,
+    "pro": 300_000,
+    "max": 1_500_000,
+    # 登録せずに試す「ゲスト」(App Storeの審査要件: アカウントなしでも機能を試せること)。少なめにする
+    "guest": int(os.getenv("GUEST_TOKEN_QUOTA", "10000")),
+}
+# 1つのIPから1日に作れるゲストの数(使える量の上限を、ゲストを作り直して回避されないように)
+GUEST_SIGNUPS_PER_IP_PER_DAY = int(os.getenv("GUEST_SIGNUPS_PER_IP_PER_DAY", "5"))
 
 # --- Stripe(サブスク課金) ---
 # 空のままなら/billing/*は503を返すだけで、それ以外の機能には一切影響しない。
@@ -1244,6 +1253,26 @@ def auth_code_signup(payload: CodeSignupRequest, request: Request):
     return {"message": "ログインコードをメールで送信しました。届いたコードでログインしてください。"}
 
 
+@app.post("/auth/guest")
+def auth_guest(request: Request):
+    """登録せずに試すためのゲストアカウントを作り、セッショントークンを返す(メールアドレス不要)。
+
+    App Storeの審査要件(5.1.1(v))で、アカウントが必須ではない機能はログインなしで使えるようにする。
+    ゲストは使える量が少なく(PLAN_TOKEN_QUOTAS["guest"])、データはこの端末のログイン状態に結びつく。
+    """
+    ip_address = _client_ip(request)
+    _enforce_code_auth_ip_rate_limit(ip_address)
+    if ip_address and count_security_events_from_ip("guest_created", ip_address) >= GUEST_SIGNUPS_PER_IP_PER_DAY:
+        raise HTTPException(status_code=429, detail="ゲストの作成が多すぎます。時間をおくか、メールアドレスで登録してください。")
+    user_id = f"guest:{uuid.uuid4().hex}"
+    upsert_user(user_id, None)
+    set_plan(user_id, "guest")
+    record_security_event(
+        "guest_created", user_id, "ゲスト", ip_address=ip_address, user_agent=_client_user_agent(request)
+    )
+    return {"token": create_app_token(user_id, get_token_version(user_id))}
+
+
 @app.post("/auth/code/login")
 def auth_code_login(payload: CodeLoginRequest, request: Request):
     """ログインコードを検証する。MFAが有効なアカウントには、セッショントークンの代わりに
@@ -2029,6 +2058,7 @@ def me(user_id: str = Depends(get_current_user)):
         **entitlement,
         "tokens_quota": quota,
         "is_admin": _is_admin(user_id),
+        "is_guest": user_id.startswith("guest:"),
         "current_terms_version": CURRENT_TERMS_VERSION,
         "terms_version": acceptance["terms_version"] if acceptance else None,
         "terms_accepted_at": acceptance["accepted_at"] if acceptance else None,
@@ -2319,6 +2349,8 @@ def referral_apply(payload: ReferralApplyRequest, request: Request, user_id: str
     user = get_user_referral(user_id)
     if not user:
         raise HTTPException(status_code=404, detail="ユーザーが見つかりません")
+    if user_id.startswith("guest:"):
+        raise HTTPException(status_code=403, detail="招待コードは、登録したアカウントで使えます。")
     if user["referral_code"]:
         raise HTTPException(status_code=409, detail="招待コードは、すでに登録済みです(1人1回まで)。")
     created = datetime.fromisoformat(user["created_at"])

@@ -167,7 +167,7 @@ function mockFetch({
   global.fetch = vi.fn((url, options = {}) => {
     const method = options.method || 'GET'
 
-    if (url === '/me') {
+    if (url === '/me' && method === 'GET') {
       return Promise.resolve(jsonResponse({ ...usage, terms_version: acceptedTermsVersion }))
     }
 
@@ -300,6 +300,14 @@ function mockFetch({
     if (typeof url === 'string' && url.startsWith('/tasks')) {
       const result = tasksBackend.handle(url, options)
       if (result) return result
+    }
+
+    if (url === '/auth/guest' && method === 'POST') {
+      return Promise.resolve(jsonResponse({ token: 'guest-token' }))
+    }
+
+    if (url === '/me' && method === 'DELETE') {
+      return Promise.resolve(jsonResponse({ deleted: true }))
     }
 
     if (url === '/referral/apply' && method === 'POST') {
@@ -1101,6 +1109,55 @@ describe('Referral codes', () => {
     expect(screen.getByText(/まで無料体験中/)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Proにアップグレード' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '解約・プラン管理' })).not.toBeInTheDocument()
+  })
+})
+
+describe('App Review requirements', () => {
+  it('lets people try the app as a guest without an account', async () => {
+    localStorage.removeItem('paper-assistant-token')
+    renderApp()
+
+    fireEvent.click(await screen.findByRole('button', { name: '登録せずに試す' }))
+    await waitFor(() => expect(localStorage.getItem('paper-assistant-token')).toBe('guest-token'))
+    expect(global.fetch).toHaveBeenCalledWith('/auth/guest', expect.objectContaining({ method: 'POST' }))
+  })
+
+  it('shows the guest badge and a notice, and confirms before a guest logs out', async () => {
+    mockFetch({ usage: { ...DEFAULT_USAGE, plan: 'guest', is_guest: true } })
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    renderApp()
+
+    expect(await screen.findByText('GUEST')).toBeInTheDocument()
+    expect(screen.getByText(/ゲストで利用中です/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Proにアップグレード' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'ログアウト' }))
+    expect(confirmSpy).toHaveBeenCalled()
+    expect(localStorage.getItem('paper-assistant-token')).toBe('test-token')
+    confirmSpy.mockRestore()
+  })
+
+  it('shows plan name, period and price next to the purchase buttons', async () => {
+    renderApp()
+
+    await screen.findByRole('button', { name: 'Proにアップグレード' })
+    expect(screen.getByText('プラン(税込)')).toBeInTheDocument()
+    expect(screen.getByText('1か月ごとに自動更新・¥1,399')).toBeInTheDocument()
+    expect(screen.getByText('1か月ごとに自動更新・¥3,299')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '利用規約' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'プライバシーポリシー' })).toBeInTheDocument()
+  })
+
+  it('starts account deletion from the menu and confirms it on the login screen', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    renderApp()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'アカウントを削除' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'アカウントを削除する' }))
+
+    expect(await screen.findByText('アカウントを削除しました。ご利用ありがとうございました。')).toBeInTheDocument()
+    expect(global.fetch).toHaveBeenCalledWith('/me', expect.objectContaining({ method: 'DELETE' }))
+    expect(localStorage.getItem('paper-assistant-token')).toBeNull()
+    confirmSpy.mockRestore()
   })
 })
 
