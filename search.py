@@ -4,14 +4,15 @@ search.py
 OpenAlex(https://openalex.org)というAPIを使って、与えられたキーワードに
 関連する学術文献を検索するモジュール。
 
-OpenAlex は全分野を横断する無料の学術文献データベースで、APIキーは不要。
-ただし「polite pool」という優先レーン(応答が速く、レート制限も緩い)を
-使うために、リクエストに自分のメールアドレスを添えるのがマナーとされている。
-(付けなくても動作するが、混雑時に弾かれやすくなる)
+OpenAlex は全分野を横断する無料の学術文献データベース。
+APIキーなしでも呼べるが、その場合は同じIPアドレスの全員で1日の無料枠を共有する。
+Renderのような共有IPのサーバーではすぐ枠が尽き、検索が全部失敗するため、
+本番では無料のAPIキー(https://openalex.org/settings/api)を OPENALEX_API_KEY に設定する。
 """
 
 from __future__ import annotations
 
+import logging
 import os
 
 import requests
@@ -25,6 +26,11 @@ OPENALEX_API_URL = "https://api.openalex.org/works"
 # polite pool 用のメールアドレス。.env に OPENALEX_MAILTO を設定すればそれを使う。
 # 未設定でも動作する(必須ではない)。
 MAILTO = os.getenv("OPENALEX_MAILTO", "")
+
+# OpenAlex のAPIキー。未設定だと共有の無料枠になり、共有IPでは検索が失敗しやすい。
+API_KEY = os.getenv("OPENALEX_API_KEY", "")
+
+logger = logging.getLogger(__name__)
 
 
 def _restore_abstract(inverted_index: dict | None) -> str:
@@ -78,8 +84,17 @@ def search_literature(query: str, limit: int = 5, language: str | None = None) -
         params["filter"] = f"language:{language}"
     if MAILTO:
         params["mailto"] = MAILTO
+    if API_KEY:
+        params["api_key"] = API_KEY
 
     response = requests.get(OPENALEX_API_URL, params=params, timeout=15)
+    if not response.ok:
+        # 呼び出し元は失敗を「文献なし」として扱うため、原因(枠切れ・キー不正など)をログに残す。
+        # URLにはAPIキーが含まれるので、ステータスと本文の先頭だけを出す。
+        logger.warning(
+            "OpenAlex search failed: status=%s api_key_set=%s body=%s",
+            response.status_code, bool(API_KEY), response.text[:200],
+        )
     response.raise_for_status()  # 4xx/5xx が返ってきたら例外を発生させる
 
     results = response.json().get("results", [])

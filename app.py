@@ -1016,7 +1016,8 @@ def _attach_literature(outline: dict, limit: int = 3) -> dict:
         for future, section in futures.items():
             try:
                 section["literature"] = future.result()
-            except Exception:
+            except Exception as exc:
+                logger.warning("Literature search failed for a section: %s", type(exc).__name__)
                 section["literature"] = []
 
     return outline
